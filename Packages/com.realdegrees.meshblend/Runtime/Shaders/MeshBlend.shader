@@ -17,12 +17,15 @@ Shader "Hidden/MeshBlend"
     // Pass 2 blends. In its first pixels beside a seam a surface fades into the other one's own pixels, mirrored
     //   across the seam on screen, so the two show the same pixels where they meet. Further out it keeps its own
     //   detail and lighting and only shifts toward the other side's colour. Between equals each side goes halfway;
-    //   where one group outranks the other, the lower side goes all the way and the higher side keeps its colour.
+    //   where one group outranks the other, the lower side goes all the way and the higher side keeps its colour. With
+    //   spill the higher side takes that share of the mix at the seam instead, over a band as many pixels wide as the
+    //   lower side's times twice the spill, and mirrors the lower side's pixels across all of it.
     // Pass 3 runs before the opaques and holds the SSAO texture inside the band at the level of the band's outer edge.
     //
     // Where something stands on a terrain none of that decides the band: passes 2, 3 and 5 read the terrain's heightmap,
     //   and a surface fades by how high each of its pixels stands over the terrain. Grass in front of the contact or a
     //   bulge over it changes what shows of the ground from frame to frame, and a band found on screen flickers with it.
+    //   Only the terrain's spill still comes from the seam on screen: nothing in the heightmap says where a rock stands.
     //
     // Everything that decides the band's shape is measured in the world: the angle, the distance to the contact and the
     // raggedness. Only finding the seam happens on screen, so the band stays put on the surfaces as the camera moves.
@@ -58,7 +61,8 @@ Shader "Hidden/MeshBlend"
         float4 _MeshBlendSize;
         float4x4 _MeshBlendInvViewProj;
         float4x4 _MeshBlendViewProj;
-        // x: the band's radius (metres); z: pixels per metre at one metre's depth; w: widest band in pixels.
+        // x: the band's radius (metres); y: spill, how much of the mix at a seam the higher side gives up (0 to 0.5);
+        // z: pixels per metre at one metre's depth; w: widest band in pixels.
         float4 _MeshBlendBand;
         // x: intensity; y: noise; z: one over the noise size (per metre); w: distance at which the blend has faded out.
         float4 _MeshBlendShape;
@@ -484,8 +488,15 @@ Shader "Hidden/MeshBlend"
             // How many of the other surface's pixels one of this surface's covers, going away from the seam: 1 where
             // the other surface is seen no flatter than this one, less where it is foreshortened more.
             float fold;
+            // Metres of each surface one pixel covers going across the seam.
+            float ownFootprint;
+            float otherFootprint;
+            // The other surface's normal at the seam, averaged around it (see SeamNormals).
+            float3 otherNormal;
             // The band in metres.
             float radius;
+            // Its outer edge here, raggedness included.
+            float edge;
             // Metres from the seam line, across this surface.
             float across;
             // The same measured in the world alone, never along the seam's line on screen: it changes smoothly from
@@ -494,6 +505,9 @@ Shader "Hidden/MeshBlend"
             float acrossWorld;
             // 1 while both surfaces face the camera at the contact, falling to 0 as either turns edge on, see SeamAt.
             float inView;
+            // Whether everything above was measured and the pixel is joined to its seam on screen (see InFrontOfSeam),
+            // also where it lies past the band: the higher side's spill can reach further than its own band.
+            bool joined;
             // 0 where the surfaces meet flat, 1 at a right angle or steeper.
             float angle;
             float eyeDepth;
@@ -821,6 +835,9 @@ Shader "Hidden/MeshBlend"
             near.ownRoom = BandRoom(near.radius, ownFootprint);
             near.otherRoom = BandRoom(near.radius, otherFootprint);
             near.fold = saturate(ownFootprint / otherFootprint);
+            near.ownFootprint = ownFootprint;
+            near.otherFootprint = otherFootprint;
+            near.otherNormal = otherNormal;
 
             // The contact above is worked out per seam pixel, and from one seam pixel to the next it sits up to half a
             // pixel higher or lower. A band many pixels wide does not show that; one a few pixels wide shows its edge
@@ -842,6 +859,7 @@ Shader "Hidden/MeshBlend"
             float patchPixels = _MeshBlendBand.z / (_MeshBlendShape.z * eyeDepth);
             float noise = _MeshBlendShape.y * saturate((patchPixels - 2.0) / 4.0);
             float edge = near.radius * (1.0 + noise * (2.0 * Raggedness(positionWS) - 1.0));
+            near.edge = edge;
             // The full mix holds over the first part of the band, so the pixels right at the seam take all of it: a mix
             // that only peaks at the seam itself leaves the pixel beside it a little of its own colour, and that little
             // runs the whole length of the seam as a straight edge. Toward the band's outer edge it eases out to nothing,
@@ -859,6 +877,7 @@ Shader "Hidden/MeshBlend"
             if (back.x != NO_SEAM && IdOf(SurfaceAt(int2(back.xy))) == ownId
                 && InFrontOfSeam(p, raw, int2(back.xy), ownId, near.radius))
                 return false;
+            near.joined = true;
             bool blends = near.strength > 0.0 && (near.closeness > 0.0 || IsEdgePixel(seam));
             return blends || (near.occlusionStrength > 0.0 && acrossWorld < max(_MeshBlendExtra.z, near.radius));
         }
@@ -989,6 +1008,13 @@ Shader "Hidden/MeshBlend"
                 : FadesIntoTerrain(own) && OnTerrain(across);
         }
 
+        // The band in metres up a surface that fades into the terrain by height.
+        float TerrainBand(uint surface)
+        {
+            float share = min(GroupData(GroupOf(surface)).z, GroupData(uint(_MeshBlendTerrainGroup)).z);
+            return min(_MeshBlendBand.x * share, 0.15 * SizeOf(surface));
+        }
+
         // A rock's fade into the terrain, from nothing but how high this very spot stands over it: the same answer from
         // every camera, whatever grows in front of the contact.
         float FadeAt(int2 p, uint surface, out float3 positionWS, out float height, out float radius)
@@ -1003,8 +1029,7 @@ Shader "Hidden/MeshBlend"
             // Well below the heightmap it is seen through a hole in the terrain, and there is no ground to fade into.
             if (above < -COVER_HEIGHT) return 0.0;
             height = max(above * TerrainNormal(positionWS.xz).y, 0.0);
-            float share = min(GroupData(group).z, GroupData(uint(_MeshBlendTerrainGroup)).z);
-            radius = min(_MeshBlendBand.x * share, 0.15 * SizeOf(surface));
+            radius = TerrainBand(surface);
             float patchPixels = _MeshBlendBand.z / (_MeshBlendShape.z * eyeDepth);
             float noise = _MeshBlendShape.y * saturate((patchPixels - 2.0) / 4.0);
             float edge = radius * (1.0 + noise * (2.0 * Raggedness(positionWS) - 1.0));
@@ -1069,6 +1094,11 @@ Shader "Hidden/MeshBlend"
             weight = FadeAt(p, surface, positionWS, height, radius);
             if (weight <= 0.0) return color;
             float eyeDepth = EyeDepth(RawDepthAt(p));
+            // With spill the terrain takes some of the rock beside it, so at the contact the rock goes only as far as the
+            // same mix: by as much as the terrain's share is wide enough on screen to show, as FragBlend gates it, or a
+            // rock seen from afar would stop short of the ground's colour and leave the seam's line.
+            float spillPixels = 2.0 * _MeshBlendBand.y * radius * _MeshBlendBand.z / eyeDepth;
+            weight *= 1.0 - _MeshBlendBand.y * saturate((spillPixels - 2.0) / 3.0);
 
             // Down the rock's own surface to where it meets the ground, and as far again out over the ground: worked
             // out in the world, so it stays put as the camera moves, and at the contact it is the pixel next door.
@@ -1152,6 +1182,77 @@ Shader "Hidden/MeshBlend"
             return lerp(color, clean.rgb / clean.a, weight);
         }
 
+        // What a pixel beside a seam fades into. Right beside the seam it is the other surface's own pixels, mirrored
+        // across the seam; further out it keeps its own detail and lighting and only shifts toward the other side's colour.
+        // With fullMirror it is the mirrored pixels across the whole band: the terrain's spill takes the rock's texture,
+        // as the rock's fade takes the ground's.
+        float3 TowardOther(int2 p, uint4 seam, SeamPoint near, float3 color, float ownRank, float otherRank, bool fullMirror)
+        {
+            // The two sides' colours right at the seam, each over the few pixels beside it. Taken that
+            // close, both stand in the same light, so how they compare is how the surfaces differ and not
+            // how they are lit: over the whole band one side can lie in a leaf's shadow and the other in
+            // the sun. Neighbouring seam pixels read all but the same pixels, so it changes smoothly
+            // along the seam. Further out they are read over as much again as the pixel is from the seam: deep
+            // in a wide band a whole row of pixels is served by one seam pixel, and a leaf's shadow crossing
+            // the seam, read over a few pixels, would be carried straight across the band as a hard edge.
+            // They are read about the point of the seam straight across from this pixel, not about its seam
+            // pixel: where the seam runs nearly level its stair steps lie many pixels apart, each serves a
+            // column that wide, and colours read about the steps change in a step from column to column, in
+            // stripes running up the band.
+            float lines = _MeshBlendSize.y / 1080.0;
+            float2 about = float2(p) - near.away * (near.pixels - 0.5);
+            float spread = max(8.0 * lines, near.pixels);
+            float4 higher = BlurredColorAt(_MeshBlendMasked, about, spread);
+            float4 otherBlur = higher;
+
+            // Away from the seam a pixel keeps its own detail and its own lighting and only shifts in
+            // colour: it becomes the other side's colour there, as much brighter or darker as the pixel
+            // itself is than its own side there. A rock's foot turns the sand's colour and stays lit and
+            // shadowed as the rock is. Fading into the other side's pixels over a wide band copies its
+            // lighting along with them, a patch of leaf shadow or a run of ripples laid on the rock a
+            // second time, mirrored. The colour is the other side's outright, not this pixel's scaled
+            // channel by channel: on a rock that is all but black a channel near zero turned the scale,
+            // and the foot, blue or orange. Between equals there is no shift, since no blur tells the two
+            // apart.
+            float3 target = color;
+            if (ownRank != otherRank)
+            {
+                float4 lower = BlurredColorAt(_MeshBlendMaskedLow, about, spread);
+                float4 ownBlur = ownRank < otherRank ? lower : higher;
+                otherBlur = ownRank < otherRank ? higher : lower;
+                if (otherBlur.a > 0.0 && ownBlur.a > 0.0)
+                {
+                    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+                    float relative = dot(color, luma) / max(dot(ownBlur.rgb, luma), 1e-3);
+                    target = otherBlur.rgb * clamp(relative, 0.25, 2.5);
+                }
+            }
+
+            // Beside the seam it fades into the other surface's own pixels instead, mirrored across the
+            // seam on screen: the pixel as far past the seam as this one is before it, so both sides show
+            // the same pixels where they meet and no line is left between two textures. That holds for
+            // the first three pixels and is gone by twelve (at 1080 lines): a narrow band is mirrored
+            // nearly through, a wide one only along the seam, where a texture with a direction to it
+            // (ripples) has little room to turn back on itself in hooks. Where the other surface is
+            // foreshortened more than this one (ground seen low under a wall), a pixel of it is a long way
+            // in the world, so the mirror takes shorter steps there and stays as near the seam in the
+            // world as this pixel is.
+            float mirrorShare = fullMirror ? 1.0 : 1.0 - smoothstep(3.0, 12.0, near.pixels / lines);
+            if (mirrorShare > 0.0)
+            {
+                // A pixel and a half past the line at the least, clear of the other surface's edge pixel.
+                float past = 1.5 + max(near.pixels - 1.0, 0.0) * near.fold;
+                float2 mirrored = float2(p) - near.away * (near.pixels + past);
+                float4 other = SurfaceColorAt(mirrored, seam.z, near.eyeDepth);
+                float3 otherColor = other.rgb / max(other.a, 1e-4);
+                // Where the mirrored pixels are not the other surface (hidden behind grass or a body, off
+                // screen, too thin a strip of it), the blur of the other side about the seam stands in.
+                if (other.a < 0.999) otherColor = lerp(otherBlur.a > 0.0 ? otherBlur.rgb : color, otherColor, other.a);
+                target = lerp(target, otherColor, mirrorShare);
+            }
+            return target;
+        }
+
         float4 FragBlend(Varyings input) : SV_Target
         {
             int2 p = int2(input.positionCS.xy);
@@ -1159,15 +1260,29 @@ Shader "Hidden/MeshBlend"
             uint own = GroupOf(layers);
             float4 color = _MeshBlendColor.Load(int3(p, 0));
             uint4 seam = _MeshBlendSeams.Load(int3(p, 0));
+            float spill = _MeshBlendBand.y;
 
             SeamPoint near;
             // On the terrain a contact with it is measured by height, see FadeAt; a seam stands for the other contacts.
+            // With spill the terrain's side of such a contact still takes its share from the seam on screen: nothing in
+            // the heightmap says where a rock stands.
             bool byHeight = OverTerrain(WorldAt(p).xz);
-            bool hasSeam = !(byHeight && AgainstTerrain(p, own, seam)) && SeamAt(p, own, seam, near);
+            bool terrainContact = byHeight && AgainstTerrain(p, own, seam);
+            bool terrainSpill = terrainContact && IsGround(own) && spill > 0.0;
+            // The higher side's spill can reach past its own band (ground seen lower than the rock spans more metres per
+            // pixel), where SeamAt finds nothing to blend: it is measured there all the same, or it ends in a cut. Past
+            // the band the lower side's weight and the edge pixels' cleaning come to nothing.
+            bool hasSeam = (!terrainContact || terrainSpill)
+                && (SeamAt(p, own, seam, near) || (spill > 0.0 && near.joined));
             // How much of the other surface this pixel shows, for the weight view.
             float taken = 0.0;
             float3 result = color.rgb;
             bool changed = false;
+            float ownRank = GroupData(own).w;
+            float otherRank = ownRank;
+            // The higher side's share, laid on last: over the edge pixels' and the terrain's cleaning, which would
+            // otherwise take it off again beside the seam.
+            float spillWeight = 0.0;
             if (hasSeam)
             {
                 // Sharp Seams lets the line itself show through in the last few pixels next to the seam, as much as
@@ -1175,10 +1290,10 @@ Shader "Hidden/MeshBlend"
                 float acrossPixels = near.across * _MeshBlendBand.z / near.eyeDepth;
                 float showLine = _MeshBlendExtra.w * near.angle * saturate(1.0 - acrossPixels / 3.0);
                 float strength = near.strength * (1.0 - showLine);
-                float ownRank = GroupData(own).w;
-                float otherRank = GroupData(GroupOf(SurfaceAt(int2(seam.xy)))).w;
+                otherRank = GroupData(GroupOf(SurfaceAt(int2(seam.xy)))).w;
 
-                if (IsEdgePixel(seam))
+                // On the terrain's side of a contact measured by height CleanGround clears its edge pixels.
+                if (IsEdgePixel(seam) && !terrainSpill)
                 {
                     // An edge pixel does not keep its own colour where the seam blends. With multisampling it is part
                     // the other surface, and what there is of its own is shaded from outside its triangle, often near
@@ -1216,78 +1331,48 @@ Shader "Hidden/MeshBlend"
 
                 if (ownRank <= otherRank)
                 {
-                    // The lower side goes all the way at the seam. Equals each go halfway, unless one side has no room
-                    // to show a band (ground seen low is a fraction of a pixel per band): then the side that has room
-                    // carries the whole fade, and the two shares still add up to one at the seam.
-                    float share = ownRank < otherRank ? near.ownRoom : near.ownRoom * (1.0 - 0.5 * near.otherRoom);
+                    // The lower side goes all the way at the seam, less what the higher side takes with spill: as much
+                    // as that share is wide enough on screen to show, gated as the higher side gates it below. Equals
+                    // each go halfway. Where the other side has no room to show a band (ground seen low is a fraction
+                    // of a pixel per band) this side carries the whole fade, and the two shares still add up to one at
+                    // the seam.
+                    float spillPixels = 2.0 * spill * near.edge / max(near.ownFootprint, 1e-6);
+                    float given = ownRank < otherRank ? spill * saturate((spillPixels - 2.0) / 3.0) : 0.5 * near.otherRoom;
+                    float share = near.ownRoom * (1.0 - given);
                     float weight = near.closeness * strength * share;
                     taken = weight;
                     if (weight > 0.0)
                     {
-                        // The two sides' colours right at the seam, each over the few pixels beside it. Taken that
-                        // close, both stand in the same light, so how they compare is how the surfaces differ and not
-                        // how they are lit: over the whole band one side can lie in a leaf's shadow and the other in
-                        // the sun. Neighbouring seam pixels read all but the same pixels, so it changes smoothly
-                        // along the seam. Further out they are read over as much again as the pixel is from the seam: deep
-                        // in a wide band a whole row of pixels is served by one seam pixel, and a leaf's shadow crossing
-                        // the seam, read over a few pixels, would be carried straight across the band as a hard edge.
-                        // They are read about the point of the seam straight across from this pixel, not about its seam
-                        // pixel: where the seam runs nearly level its stair steps lie many pixels apart, each serves a
-                        // column that wide, and colours read about the steps change in a step from column to column, in
-                        // stripes running up the band.
-                        float lines = _MeshBlendSize.y / 1080.0;
-                        float2 about = float2(p) - near.away * (near.pixels - 0.5);
-                        float spread = max(8.0 * lines, near.pixels);
-                        float4 higher = BlurredColorAt(_MeshBlendMasked, about, spread);
-
-                        // Away from the seam a pixel keeps its own detail and its own lighting and only shifts in
-                        // colour: it becomes the other side's colour there, as much brighter or darker as the pixel
-                        // itself is than its own side there. A rock's foot turns the sand's colour and stays lit and
-                        // shadowed as the rock is. Fading into the other side's pixels over a wide band copies its
-                        // lighting along with them, a patch of leaf shadow or a run of ripples laid on the rock a
-                        // second time, mirrored. The colour is the other side's outright, not this pixel's scaled
-                        // channel by channel: on a rock that is all but black a channel near zero turned the scale,
-                        // and the foot, blue or orange. Between equals there is no shift, since no blur tells the two
-                        // apart.
-                        float3 target = result;
-                        if (ownRank < otherRank)
-                        {
-                            float4 lower = BlurredColorAt(_MeshBlendMaskedLow, about, spread);
-                            if (higher.a > 0.0 && lower.a > 0.0)
-                            {
-                                const float3 luma = float3(0.2126, 0.7152, 0.0722);
-                                float relative = dot(result, luma) / max(dot(lower.rgb, luma), 1e-3);
-                                target = higher.rgb * clamp(relative, 0.25, 2.5);
-
-                            }
-                        }
-
-                        // Beside the seam it fades into the other surface's own pixels instead, mirrored across the
-                        // seam on screen: the pixel as far past the seam as this one is before it, so both sides show
-                        // the same pixels where they meet and no line is left between two textures. That holds for
-                        // the first three pixels and is gone by twelve (at 1080 lines): a narrow band is mirrored
-                        // nearly through, a wide one only along the seam, where a texture with a direction to it
-                        // (ripples) has little room to turn back on itself in hooks. Where the other surface is
-                        // foreshortened more than this one (ground seen low under a wall), a pixel of it is a long way
-                        // in the world, so the mirror takes shorter steps there and stays as near the seam in the
-                        // world as this pixel is.
-                        float mirrorShare = 1.0 - smoothstep(3.0, 12.0, near.pixels / lines);
-                        if (mirrorShare > 0.0)
-                        {
-                            // A pixel and a half past the line at the least, clear of the other surface's edge pixel.
-                            float past = 1.5 + max(near.pixels - 1.0, 0.0) * near.fold;
-                            float2 mirrored = float2(p) - near.away * (near.pixels + past);
-                            float4 other = SurfaceColorAt(mirrored, seam.z, near.eyeDepth);
-                            float3 otherColor = other.rgb / max(other.a, 1e-4);
-                            // Where the mirrored pixels are not the other surface (hidden behind grass or a body, off
-                            // screen, too thin a strip of it), the blur of the higher side about the seam stands in.
-                            if (other.a < 0.999) otherColor = lerp(higher.a > 0.0 ? higher.rgb : result, otherColor, other.a);
-                            target = lerp(target, otherColor, mirrorShare);
-                        }
-
-                        result = lerp(result, target, weight);
+                        result = lerp(result, TowardOther(p, seam, near, result, ownRank, otherRank, false), weight);
                         changed = true;
                     }
+                }
+                else if (spill > 0.0)
+                {
+                    // The higher side takes the spill at the seam, over as many pixels on screen as the lower side's
+                    // band covers (on a rock fading into the terrain by height, its fade up the rock), times twice the
+                    // spill: at a spill of a half, the even mix, the blend is centred on the seam on screen, however
+                    // differently the two surfaces are foreshortened.
+                    // Narrowed as either surface turns edge on, as near.radius is, so it draws back rather than vanishing.
+                    float otherBand = near.radius;
+                    if (terrainSpill)
+                    {
+                        // The rock's fade is a height; up a flank that leans back it runs further along the surface, as
+                        // GroundFade runs down it to the contact.
+                        float3 up = TerrainNormal(WorldAt(int2(seam.xy)).xz);
+                        // The rock's normal averaged about the seam, not its seam pixel's own: a normal map turns that
+                        // from pixel to pixel, and the band's width would step along the seam with it.
+                        float rise = dot(near.otherNormal, up);
+                        float steep = sqrt(saturate(1.0 - rise * rise));
+                        otherBand = TerrainBand(SurfaceAt(int2(seam.xy))) * near.inView / max(steep, 0.35);
+                    }
+                    float ragged = near.edge / max(near.radius, 1e-4);
+                    float spillPixels = 2.0 * spill * otherBand * ragged / max(near.otherFootprint, 1e-6);
+                    float spillEdge = spillPixels * near.ownFootprint;
+                    float closeness = smoothstep(0.0, 1.0,
+                        saturate((1.0 - near.across / max(spillEdge, 1e-6)) / _MeshBlendExtra.x));
+                    spillWeight = closeness * strength * saturate((spillPixels - 2.0) / 3.0) * spill;
+                    taken = spillWeight;
                 }
             }
 
@@ -1303,6 +1388,12 @@ Shader "Hidden/MeshBlend"
                 float cleaned;
                 result = CleanGround(p, result, cleaned);
                 changed = changed || cleaned > 0.0;
+            }
+
+            if (spillWeight > 0.0)
+            {
+                result = lerp(result, TowardOther(p, seam, near, result, ownRank, otherRank, true), spillWeight);
+                changed = true;
             }
 
             if (_MeshBlendDebug == 1)

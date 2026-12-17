@@ -5,8 +5,7 @@ standing on the ground, two boulders pushed together) with a screen-space pass. 
 are.
 
 Full documentation, images and the demo: <https://github.com/realdegrees/meshblend>. This is a fork: contacts with a
-Unity Terrain are blended by height above its heightmap, the band has one radius, and *Spill* lets the higher side of a
-seam take a share of the lower one.
+Unity Terrain are blended by height above its heightmap, and the band has one radius.
 
 ## Requirements
 
@@ -37,7 +36,6 @@ remove it.
 | Intensity | How much of the other side is mixed in. 0 switches the effect off and records no passes. |
 | Radius | Metres the band reaches: up a surface standing on the terrain, and to each side of a seam between two other surfaces. Small objects get a narrower one. |
 | Softness | How much of the band is spent fading out: lower hides the line better and ends more abruptly, 1 fades from the contact on. |
-| Spill | How much of the lower side reaches onto the higher one where groups of different priority meet (the rock onto the terrain). 0 leaves the higher side as it is; 0.5 centres the blend on the seam on screen. |
 | Sharp Seams | How much of the seam line shows through where the surfaces meet at a sharp angle (0 blends it away). |
 | Noise, Noise Size | How ragged the band's outer edge is, and the size of its world-anchored pattern. |
 | Occlusion, Occlusion Reach | How much URP SSAO stays near a contact, and how far from it (about your SSAO radius). |
@@ -45,7 +43,7 @@ remove it.
 
 | On the Renderer Feature | |
 |---|---|
-| Surface Groups | Which renderers take part, by rendering layer, each with its share of the band, a priority (the lower side of a seam fades into the higher one, which keeps its own colour unless *Spill* gives it a share) and whether it is ground (one surface, own depth pass). |
+| Surface Groups | Which renderers take part, by rendering layer, each with its share of the band, a priority (the lower side of a seam fades into the higher one, which keeps its own colour) and whether it is ground (one surface, own depth pass). |
 | Blend Matrix | Which groups blend with each other. |
 | Search Reach | How far the seam search reaches, as a share of the screen height. Every doubling costs one more short pass. |
 | Debug View | *Ids* colours every taking-part surface; *Weight* shows the blend in red. |
@@ -58,10 +56,7 @@ remove it.
 - Taking-part renderers are drawn once more with a plain id shader, so alpha clipping and vertex animation are ignored
   for finding the seam (fine for rocks and buildings, not for foliage).
 - Statically batched objects share one id and so do not blend into each other.
-- Screen space: a seam hidden behind something else is not blended. Contacts with a Unity Terrain are the exception,
-  except for the terrain's own *Spill* share, which is found on screen.
-- *Spill* mirrors the lower side across the seam: a rock whose colour changes with height (moss over stone) shows that
-  change upside down on the ground, like a reflection. Lower *Spill*, *Radius* or a higher *Softness* keep it short.
+- Screen space: a seam hidden behind something else is not blended. Contacts with a Unity Terrain are the exception.
 - Only one terrain tile, the one nearest the camera, is blended by height; on the others seams are found on screen.
 
 ## License

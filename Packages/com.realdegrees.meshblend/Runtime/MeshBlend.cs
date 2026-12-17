@@ -30,12 +30,6 @@ namespace MeshBlending
                  "better, and ends it more abruptly.")]
         public ClampedFloatParameter softness = new ClampedFloatParameter(0.7f, 0f, 1f);
 
-        [Tooltip("How much of the lower side reaches onto the higher one where two groups of different priority meet " +
-                 "(the rock onto the terrain): the share of the mix at the seam the higher side takes, over a band of " +
-                 "twice that share of the lower side's band in pixels, its pixels mirrored across the seam. 0 leaves " +
-                 "the higher side as it is; 0.5 centres the blend on the seam on screen.")]
-        public ClampedFloatParameter spill = new ClampedFloatParameter(0f, 0f, 0.5f);
-
         [Tooltip("How much of the seam line shows through where the surfaces meet at a sharp angle: 0 blends it away " +
                  "completely, 1 keeps a right-angle seam's line in the last few pixels next to it, with the blend around it. " +
                  "Seams that meet flatter show less of it.")]

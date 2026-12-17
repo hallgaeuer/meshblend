@@ -40,8 +40,8 @@ namespace MeshBlending
 
         [Range(0, 3)]
         [Tooltip("Where two groups meet, the lower one fades into the higher one, which keeps its own colour (sand " +
-                 "rising onto a rock while the rock's grey never spreads over the sand) unless the volume's Spill gives " +
-                 "it a share. Equal priorities meet in an even mix.")]
+                 "rising onto a rock while the rock's grey never spreads over the sand). Equal priorities meet in an " +
+                 "even mix.")]
         public int priority;
 
         [Tooltip("Ground: drawn with the renderers' own DepthOnly pass instead of the id shader, and all of the group " +
@@ -398,7 +398,7 @@ namespace MeshBlending
                     size = new Vector4(width, height, 1f / width, 1f / height),
                     viewProjection = viewProjection,
                     invViewProjection = viewProjection.inverse,
-                    band = new Vector4(settings.radius.value, settings.spill.value, pixelsPerMetre,
+                    band = new Vector4(settings.radius.value, 0f, pixelsPerMetre,
                         maxPixels),
                     shape = new Vector4(settings.intensity.value, settings.noise.value, 1f / settings.noiseSize.value,
                         settings.maxDistance.value),

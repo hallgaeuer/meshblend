@@ -16,15 +16,12 @@ MonoBehaviour:
   intensity:
     m_OverrideState: 1
     m_Value: 1
-  rightAngleRadius:
+  radius:
     m_OverrideState: 0
-    m_Value: 0.05
-  flatRadius:
+    m_Value: 0.15
+  softness:
     m_OverrideState: 0
-    m_Value: 0.2
-  flatFalloff:
-    m_OverrideState: 0
-    m_Value: 4
+    m_Value: 0.7
   sharpSeams:
     m_OverrideState: 0
     m_Value: 0

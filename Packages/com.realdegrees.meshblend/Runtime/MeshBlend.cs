@@ -21,20 +21,14 @@ namespace MeshBlending
         [Tooltip("How much of the other side is mixed in. Zero switches the effect off and records no passes.")]
         public ClampedFloatParameter intensity = new ClampedFloatParameter(0f, 0f, 1f);
 
-        [Tooltip("Metres from the seam to where the band ends, on each side, where the two surfaces meet at a right " +
-                 "angle or steeper (a wall on the ground, a boulder's side going into the terrain).")]
-        public ClampedFloatParameter rightAngleRadius = new ClampedFloatParameter(0.06f, 0.01f, 2f);
+        [Tooltip("Metres the band reaches: up a surface standing on the terrain, and to each side of a seam between " +
+                 "two other surfaces. Small objects get a narrower one.")]
+        public ClampedFloatParameter radius = new ClampedFloatParameter(0.15f, 0.01f, 2f);
 
-        [Tooltip("Metres from the seam to where the band ends, on each side, where the two surfaces meet nearly flat " +
-                 "(a slab lying in the ground, a ledge running out into a slope). Toward a right angle the band narrows " +
-                 "as Flat Falloff sets.")]
-        public ClampedFloatParameter flatRadius = new ClampedFloatParameter(0.5f, 0.01f, 2f);
-
-        [Tooltip("How quickly the band narrows from the flat radius toward the right-angle radius as the surfaces meet " +
-                 "steeper. 1 narrows it evenly with the angle; at the default 4 the flat radius holds only within a few " +
-                 "degrees of flat (about 60% of it at 10 degrees) and a 45 degree contact is close to the right-angle " +
-                 "radius.")]
-        public ClampedFloatParameter flatFalloff = new ClampedFloatParameter(4f, 1f, 12f);
+        [Tooltip("How much of the band is spent fading out. At 1 the fade starts right at the contact: the gentlest " +
+                 "transition, but the line shows more. Lower keeps more of the band fully blended, which hides the line " +
+                 "better, and ends it more abruptly.")]
+        public ClampedFloatParameter softness = new ClampedFloatParameter(0.7f, 0f, 1f);
 
         [Tooltip("How much of the seam line shows through where the surfaces meet at a sharp angle: 0 blends it away " +
                  "completely, 1 keeps a right-angle seam's line in the last few pixels next to it, with the blend around it. " +

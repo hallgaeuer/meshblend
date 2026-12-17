@@ -6,6 +6,9 @@ using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.RenderGraphModule.Util;
 using UnityEngine.Rendering.Universal;
+#if UNITY_6000_7_OR_NEWER
+using Unity.Scripting.LifecycleManagement;
+#endif
 
 namespace MeshBlending
 {
@@ -61,12 +64,15 @@ namespace MeshBlending
     /// detail and lighting and takes on the other side's colour, over a band measured on the surfaces in the world.
     /// </summary>
     [DisallowMultipleRendererFeature("Mesh Blend")]
-    public sealed class MeshBlendRendererFeature : ScriptableRendererFeature
+    public sealed partial class MeshBlendRendererFeature : ScriptableRendererFeature
     {
         const string ShaderName = "Hidden/MeshBlend";
 
         /// <summary>Overrides the feature's own <see cref="debugView"/> while it is not <c>None</c>, for a debug menu
         /// that should not edit the renderer asset.</summary>
+#if UNITY_6000_7_OR_NEWER
+        [AutoStaticsCleanup]
+#endif
         public static MeshBlendDebugView ForcedDebugView;
 
         [SerializeField, Tooltip("Hidden/MeshBlend. Kept as a reference so builds include it.")]
@@ -91,6 +97,7 @@ namespace MeshBlending
         [SerializeField, Tooltip("Draws a view of the setup instead of the blend.")]
         MeshBlendDebugView debugView = MeshBlendDebugView.None;
 
+        readonly List<Terrain> _terrains = new List<Terrain>();
         Material _material;
         SeamPass _seamPass;
         BlendPass _blendPass;
@@ -119,8 +126,53 @@ namespace MeshBlending
 
             _seamPass.Setup(groups, searchReach,
                 ForcedDebugView != MeshBlendDebugView.None ? ForcedDebugView : debugView);
+            BindTerrain(cameraData.camera.transform.position);
             renderer.EnqueuePass(_seamPass);
             renderer.EnqueuePass(_blendPass);
+        }
+
+        /// <summary>Hands the shader the heightmap of the terrain tile the camera is over, or of the nearest one. Every
+        /// frame, because the Editor drops and recreates a terrain's heightmap texture (on a scene save, for one).</summary>
+        void BindTerrain(Vector3 cameraPosition)
+        {
+            Terrain.GetActiveTerrains(_terrains);
+            Terrain nearest = null;
+            int nearestGroup = 0;
+            float nearestDistance = float.MaxValue;
+            for (int i = 0; i < _terrains.Count; i++)
+            {
+                Terrain terrain = _terrains[i];
+                if (terrain.terrainData == null) continue;
+                int group = GroundGroupOf(terrain.renderingLayerMask);
+                if (group == 0) continue;
+                Vector3 size = terrain.terrainData.size;
+                var bounds = new Bounds(terrain.GetPosition() + size * 0.5f, size);
+                float distance = bounds.SqrDistance(new Vector3(cameraPosition.x, bounds.center.y, cameraPosition.z));
+                if (distance >= nearestDistance) continue;
+                nearest = terrain;
+                nearestGroup = group;
+                nearestDistance = distance;
+            }
+
+            _material.SetInteger(TerrainGroupId, nearestGroup);
+            if (nearest == null)
+            {
+                _material.SetTexture(HeightmapId, Texture2D.blackTexture);
+                return;
+            }
+            TerrainData data = nearest.terrainData;
+            _material.SetTexture(HeightmapId, data.heightmapTexture);
+            _material.SetVector(TerrainOriginId, nearest.GetPosition());
+            _material.SetVector(TerrainSizeId,
+                new Vector4(data.size.x, data.size.y, data.size.z, data.heightmapResolution));
+        }
+
+        /// <summary>The ground group a rendering layer mask belongs to, plus one, or 0.</summary>
+        int GroundGroupOf(uint layerMask)
+        {
+            for (int i = 0; i < Mathf.Min(groups.Count, MaxGroups); i++)
+                if (groups[i].ground && (groups[i].layers.value & layerMask) != 0u) return i + 1;
+            return 0;
         }
 
         protected override void Dispose(bool disposing)
@@ -169,6 +221,10 @@ namespace MeshBlending
         static readonly int GroupCountId = Shader.PropertyToID("_MeshBlendGroupCount");
         static readonly int GroundGroupId = Shader.PropertyToID("_MeshBlendGroundGroup");
         static readonly int StepId = Shader.PropertyToID("_MeshBlendStep");
+        static readonly int HeightmapId = Shader.PropertyToID("_MeshBlendHeightmap");
+        static readonly int TerrainOriginId = Shader.PropertyToID("_MeshBlendTerrainOrigin");
+        static readonly int TerrainSizeId = Shader.PropertyToID("_MeshBlendTerrainSize");
+        static readonly int TerrainGroupId = Shader.PropertyToID("_MeshBlendTerrainGroup");
         static readonly int DebugId = Shader.PropertyToID("_MeshBlendDebug");
 
         const int SeedShaderPass = 0;
@@ -251,6 +307,9 @@ namespace MeshBlending
             cmd.DrawProcedural(Matrix4x4.identity, material, pass, MeshTopology.Triangles, 3, 1);
         }
 
+#if UNITY_6000_7_OR_NEWER
+        [NoAutoStaticsCleanup]
+#endif
         sealed class SeamPass : ScriptableRenderPass
         {
             // Here rather than on the feature: a ScriptableObject's static initializer may not create shader tags.
@@ -339,11 +398,11 @@ namespace MeshBlending
                     size = new Vector4(width, height, 1f / width, 1f / height),
                     viewProjection = viewProjection,
                     invViewProjection = viewProjection.inverse,
-                    band = new Vector4(settings.rightAngleRadius.value, settings.flatRadius.value, pixelsPerMetre,
+                    band = new Vector4(settings.radius.value, 0f, pixelsPerMetre,
                         maxPixels),
                     shape = new Vector4(settings.intensity.value, settings.noise.value, 1f / settings.noiseSize.value,
                         settings.maxDistance.value),
-                    extra = new Vector4(settings.flatFalloff.value, settings.occlusion.value, settings.occlusionReach.value, settings.sharpSeams.value),
+                    extra = new Vector4(Mathf.Max(settings.softness.value, 0.05f), settings.occlusion.value, settings.occlusionReach.value, settings.sharpSeams.value),
                     groups = _groups,
                     groupLinks = _groupLinks,
                     groupCount = _groupCount,

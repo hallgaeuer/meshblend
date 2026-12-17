@@ -4,7 +4,8 @@ Soft contacts for URP. Softens the hard line where one surface meets another (a 
 standing on the ground, two boulders pushed together) with a screen-space pass. Materials, meshes and URP stay as they
 are.
 
-Full documentation, images and the demo: <https://github.com/realdegrees/meshblend>
+Full documentation, images and the demo: <https://github.com/realdegrees/meshblend>. This is a fork: contacts with a
+Unity Terrain are blended by height above its heightmap, and the band has one radius.
 
 ## Requirements
 
@@ -33,9 +34,8 @@ remove it.
 | On the Volume | |
 |---|---|
 | Intensity | How much of the other side is mixed in. 0 switches the effect off and records no passes. |
-| Right Angle Radius | Metres from the seam to the band's end where the surfaces meet at 90° or steeper. |
-| Flat Radius | The same where the surfaces meet nearly flat. |
-| Flat Falloff | How quickly the band narrows from the flat radius toward the right-angle one as the contact steepens. |
+| Radius | Metres the band reaches: up a surface standing on the terrain, and to each side of a seam between two other surfaces. Small objects get a narrower one. |
+| Softness | How much of the band is spent fading out: lower hides the line better and ends more abruptly, 1 fades from the contact on. |
 | Sharp Seams | How much of the seam line shows through where the surfaces meet at a sharp angle (0 blends it away). |
 | Noise, Noise Size | How ragged the band's outer edge is, and the size of its world-anchored pattern. |
 | Occlusion, Occlusion Reach | How much URP SSAO stays near a contact, and how far from it (about your SSAO radius). |
@@ -56,7 +56,8 @@ remove it.
 - Taking-part renderers are drawn once more with a plain id shader, so alpha clipping and vertex animation are ignored
   for finding the seam (fine for rocks and buildings, not for foliage).
 - Statically batched objects share one id and so do not blend into each other.
-- Screen space: a seam hidden behind something else is not blended.
+- Screen space: a seam hidden behind something else is not blended. Contacts with a Unity Terrain are the exception.
+- Only one terrain tile, the one nearest the camera, is blended by height; on the others seams are found on screen.
 
 ## License
 

@@ -7,13 +7,26 @@ itself.
 
 ![The blend off and on across a divider, on sand, grass and dirt](docs/images/mesh-blend.gif)
 
+## About this fork
+
+A fork of [realdegrees/meshblend](https://github.com/realdegrees/meshblend). What differs:
+
+- **Contacts with a Unity Terrain are blended by height**, read from the terrain's heightmap, instead of from a seam
+  found on screen. With grass over the ground or rocks that bulge over their foot, what shows of a contact changes with
+  every camera move, and whole stretches of the blend switched on and off. Seams between two meshes still work as before.
+- **Pixels that multisampling mixed across the edge are cleaned**, which removes bright dashes along it.
+- **One *Radius*** replaces *Right Angle Radius*, *Flat Radius* and *Flat Falloff*.
+
+The images below show the original.
+
 ## Features
 
 - Works with any opaque shader and with Unity Terrain, including the GPU Resident Drawer.
 - No URP fork, no material or shader changes, nothing to bake.
 - The band is measured on the surfaces in the world, so it holds its shape as the camera moves.
-- Its width follows the angle between the surfaces: wide where they meet nearly flat, narrow at a right angle, and
-  never more than a share of a small stone's size.
+- Its width is never more than a share of a small stone's size.
+- On a Unity Terrain the band is measured as height above the heightmap, so grass in front of a contact and bulging
+  rocks don't make it flicker.
 - Surface groups by rendering layer, each with its own share of the band and a priority, and a matrix of which
   groups blend with which. Where the ground outranks a rock, the rock fades into the ground and the ground keeps
   its own colour: the seam stays hidden and sand rises onto the rock, but none of the rock's grey spreads over the
@@ -77,9 +90,8 @@ On the **Volume override** (the look, blendable per area like any post effect):
 | Setting | Default | |
 |---|---|---|
 | Intensity | 0 | How much of the other side is mixed in. 0 switches the effect off and records no passes. |
-| Right Angle Radius | 0.06 m | Band width on each side where the surfaces meet at 90° or steeper. |
-| Flat Radius | 0.5 m | Band width where the surfaces meet nearly flat. |
-| Flat Falloff | 4 | How quickly the band narrows from the flat radius toward the right-angle one as the contact steepens: at 4 the flat radius holds only within a few degrees of flat and a 45° contact is close to the right-angle radius; 1 narrows it evenly with the angle. |
+| Radius | 0.15 m | How far the band reaches: up a surface standing on the terrain, and to each side of a seam between two other surfaces. Small objects get a narrower one. |
+| Softness | 0.7 | How much of the band is spent fading out. Lower keeps more of it fully blended, which hides the line better, and ends it more abruptly; at 1 the fade starts right at the contact. |
 | Sharp Seams | 0 | How much of the seam line shows through where the surfaces meet at a sharp angle. 0 blends it away. |
 | Noise | 0.4 | How ragged the band's outer edge is. The seam itself never moves. |
 | Noise Size | 0.1 m | Size of the raggedness pattern, fixed to the world. |

@@ -20,6 +20,10 @@ Shader "Hidden/MeshBlend"
     //   where one group outranks the other, the lower side goes all the way and the higher side keeps its colour.
     // Pass 3 runs before the opaques and holds the SSAO texture inside the band at the level of the band's outer edge.
     //
+    // Where something stands on a terrain none of that decides the band: passes 2, 3 and 5 read the terrain's heightmap,
+    //   and a surface fades by how high each of its pixels stands over the terrain. Grass in front of the contact or a
+    //   bulge over it changes what shows of the ground from frame to frame, and a band found on screen flickers with it.
+    //
     // Everything that decides the band's shape is measured in the world: the angle, the distance to the contact and the
     // raggedness. Only finding the seam happens on screen, so the band stays put on the surfaces as the camera moves.
     //
@@ -54,12 +58,11 @@ Shader "Hidden/MeshBlend"
         float4 _MeshBlendSize;
         float4x4 _MeshBlendInvViewProj;
         float4x4 _MeshBlendViewProj;
-        // x: radius where the surfaces meet at a right angle; y: where they meet flat (metres); z: pixels per metre at
-        // one metre's depth; w: widest band in pixels.
+        // x: the band's radius (metres); z: pixels per metre at one metre's depth; w: widest band in pixels.
         float4 _MeshBlendBand;
         // x: intensity; y: noise; z: one over the noise size (per metre); w: distance at which the blend has faded out.
         float4 _MeshBlendShape;
-        // x: how fast the flat radius falls off toward a right angle; y: how much occlusion stays near a contact; z:
+        // x: how much of the band is the fade, never zero; y: how much occlusion stays near a contact; z:
         // how far from a contact the occlusion is flattened (metres); w: how much of a sharp seam's line shows through.
         float4 _MeshBlendExtra;
         float4 _MeshBlendOcclusionSize;
@@ -154,7 +157,7 @@ Shader "Hidden/MeshBlend"
 
         bool IsGround(uint group)
         {
-            return group != NO_GROUP && _MeshBlendGroupLinks[group - 1u].y > 0.5;
+            return group != NO_GROUP && _MeshBlendGroupLinks[max(group, 1u) - 1u].y > 0.5;
         }
 
         // Whether two groups blend where they meet.
@@ -171,16 +174,12 @@ Shader "Hidden/MeshBlend"
             return exp2(((surface >> 3) & SIZE_STEPS) / (float)SIZE_STEPS * SIZE_LOG_RANGE + SIZE_LOG_MIN);
         }
 
-        // The band in metres where two surfaces touch, at the angle between them, 0 meeting flat and 1 at a right angle
-        // or steeper: the smaller of the two groups' shares of it, and never so wide that the whole band, both sides at
-        // their raggedest, spans more than a fifth of the smaller object, so a stone not much taller than the band does
-        // not melt into the ground whole.
-        float BandRadius(uint a, uint b, float angle)
+        // The band in metres where two surfaces touch: the smaller of the two groups' shares of it, and never so wide that
+        // the whole band, both sides at their raggedest, spans more than a fifth of the smaller object, so a stone not
+        // much taller than the band does not melt into the ground whole.
+        float BandRadius(uint a, uint b)
         {
-            // The flat radius holds only near flat: its share falls off as a power of how flat the contact is, so a
-            // contact at 45 degrees is already close to the right-angle radius.
-            float radius = lerp(_MeshBlendBand.x, _MeshBlendBand.y, pow(saturate(1.0 - angle), _MeshBlendExtra.x));
-            radius *= min(GroupData(GroupOf(a)).z, GroupData(GroupOf(b)).z);
+            float radius = _MeshBlendBand.x * min(GroupData(GroupOf(a)).z, GroupData(GroupOf(b)).z);
             return min(radius, 0.1 * min(SizeOf(a), SizeOf(b)) / (1.0 + _MeshBlendShape.y));
         }
 
@@ -226,7 +225,7 @@ Shader "Hidden/MeshBlend"
         // turn it, however close the camera comes.
         float PatchStride(int2 p, uint a, uint b)
         {
-            float widest = max(BandRadius(a, b, 0.0), BandRadius(a, b, 1.0));
+            float widest = BandRadius(a, b);
             return clamp(0.25 * widest * _MeshBlendBand.z / EyeDepth(RawDepthAt(p)), 1.0, 32.0);
         }
 
@@ -676,7 +675,7 @@ Shader "Hidden/MeshBlend"
             float touch = touchCount > 0.0 ? touchNear / touchCount : SeamTouch(seam.w);
             // Never narrower than a few pixels on screen: a right-angle band of a few centimetres is under two pixels
             // a little way off, too narrow to show a blend, and the seam would be left hard there.
-            near.radius = max(BandRadius(ownSurface, otherSurface, angle), MIN_BAND_PIXELS * eyeDepth / _MeshBlendBand.z);
+            near.radius = max(BandRadius(ownSurface, otherSurface), MIN_BAND_PIXELS * eyeDepth / _MeshBlendBand.z);
             near.angle = angle;
             near.eyeDepth = eyeDepth;
 
@@ -847,7 +846,7 @@ Shader "Hidden/MeshBlend"
             // that only peaks at the seam itself leaves the pixel beside it a little of its own colour, and that little
             // runs the whole length of the seam as a straight edge. Toward the band's outer edge it eases out to nothing,
             // so the edge leaves no line: a falloff that reaches zero at a slant draws a crease where it stops.
-            near.closeness = smoothstep(0.0, 1.0, saturate((1.0 - near.across / max(edge, 1e-4)) / 0.8));
+            near.closeness = smoothstep(0.0, 1.0, saturate((1.0 - near.across / max(edge, 1e-4)) / _MeshBlendExtra.x));
             // Close up a band can outgrow the seam search's reach on screen; it fades out before the reach rather than
             // ending in a cut.
             float searched = length(toHere);
@@ -909,6 +908,128 @@ Shader "Hidden/MeshBlend"
             return sum;
         }
 
+        // The terrain that takes part, read from its own heightmap: where a surface stands on it is then known from the
+        // world alone and not from what of the ground happens to show beside the surface in this frame.
+        Texture2D<float> _MeshBlendHeightmap;
+        float4 _MeshBlendTerrainOrigin;
+        // xyz: the terrain's size in metres; w: the heightmap's resolution.
+        float4 _MeshBlendTerrainSize;
+        // The terrain's surface group plus one, or 0 without a terrain: then every seam is found on screen.
+        int _MeshBlendTerrainGroup;
+        // Metres above the terrain up to which what stands on it (grass) counts as ground for its colour.
+        #define COVER_HEIGHT 0.5
+
+        float TerrainHeight(float2 xz)
+        {
+            float2 uv = (xz - _MeshBlendTerrainOrigin.xz) / _MeshBlendTerrainSize.xz;
+            uv = (uv * (_MeshBlendTerrainSize.w - 1.0) + 0.5) / _MeshBlendTerrainSize.w;
+            return _MeshBlendTerrainOrigin.y + _MeshBlendHeightmap.SampleLevel(sampler_LinearClamp, uv, 0) * _MeshBlendTerrainSize.y * (65535.0 / 32766.0);
+        }
+
+        bool OverTerrain(float2 xz)
+        {
+            float2 uv = (xz - _MeshBlendTerrainOrigin.xz) / _MeshBlendTerrainSize.xz;
+            return _MeshBlendTerrainGroup > 0 && all(uv >= 0.0) && all(uv <= 1.0);
+        }
+
+        float3 TerrainNormal(float2 xz)
+        {
+            const float e = 0.5;
+            return normalize(float3(TerrainHeight(xz - float2(e, 0)) - TerrainHeight(xz + float2(e, 0)), 2.0 * e,
+                TerrainHeight(xz - float2(0, e)) - TerrainHeight(xz + float2(0, e))));
+        }
+
+        bool StandsOnGround(uint surface)
+        {
+            uint group = GroupOf(surface);
+            return group != NO_GROUP && !IsGround(group);
+        }
+
+        // Whether a pixel shows the terrain or something low growing on it.
+        bool ShowsGround(int2 p, uint surface)
+        {
+            if (StandsOnGround(surface)) return false;
+            if (GroupOf(surface) != NO_GROUP) return true;
+            float3 positionWS = WorldAt(p);
+            if (!OverTerrain(positionWS.xz)) return false;
+            float height = positionWS.y - TerrainHeight(positionWS.xz);
+            return height < COVER_HEIGHT && height > -COVER_HEIGHT;
+        }
+
+        bool BesideStanding(int2 p)
+        {
+            bool touches = false;
+            [unroll]
+            for (int i = 0; i < 8; i++) touches = touches || StandsOnGround(SurfaceAt(ClampPixel(p + Neighbours[i])));
+            return touches;
+        }
+
+        // Whether a group fades into the terrain by height: only one the terrain outranks. Equals and higher groups
+        // need the ground to change as well, which only a seam found on screen does.
+        bool FadesIntoTerrain(uint group)
+        {
+            uint terrain = uint(_MeshBlendTerrainGroup);
+            return !IsGround(group) && Blends(group, terrain) && GroupData(group).w < GroupData(terrain).w;
+        }
+
+        // Whether a pixel shows the terrain itself, and not another ground mesh above it (a bridge, a ledge).
+        bool OnTerrain(int2 p)
+        {
+            float3 positionWS = WorldAt(p);
+            return GroupOf(SurfaceAt(p)) == uint(_MeshBlendTerrainGroup) && OverTerrain(positionWS.xz)
+                && abs(positionWS.y - TerrainHeight(positionWS.xz)) < COVER_HEIGHT;
+        }
+
+        // Whether a pixel's seam is one between the terrain and something that fades into it by height.
+        bool AgainstTerrain(int2 p, uint own, uint4 seam)
+        {
+            if (seam.x == NO_SEAM) return false;
+            int2 across = int2(seam.xy);
+            return IsGround(own) ? OnTerrain(p) && FadesIntoTerrain(GroupOf(SurfaceAt(across)))
+                : FadesIntoTerrain(own) && OnTerrain(across);
+        }
+
+        // A rock's fade into the terrain, from nothing but how high this very spot stands over it: the same answer from
+        // every camera, whatever grows in front of the contact.
+        float FadeAt(int2 p, uint surface, out float3 positionWS, out float height, out float radius)
+        {
+            float eyeDepth = EyeDepth(RawDepthAt(p));
+            positionWS = WorldAt(p);
+            height = 0.0;
+            radius = 0.0;
+            uint group = GroupOf(surface);
+            if (!OverTerrain(positionWS.xz) || !FadesIntoTerrain(group)) return 0.0;
+            float above = positionWS.y - TerrainHeight(positionWS.xz);
+            // Well below the heightmap it is seen through a hole in the terrain, and there is no ground to fade into.
+            if (above < -COVER_HEIGHT) return 0.0;
+            height = max(above * TerrainNormal(positionWS.xz).y, 0.0);
+            float share = min(GroupData(group).z, GroupData(uint(_MeshBlendTerrainGroup)).z);
+            radius = min(_MeshBlendBand.x * share, 0.15 * SizeOf(surface));
+            float patchPixels = _MeshBlendBand.z / (_MeshBlendShape.z * eyeDepth);
+            float noise = _MeshBlendShape.y * saturate((patchPixels - 2.0) / 4.0);
+            float edge = radius * (1.0 + noise * (2.0 * Raggedness(positionWS) - 1.0));
+            return smoothstep(0.0, 1.0, saturate((1.0 - height / max(edge, 1e-4)) / _MeshBlendExtra.x)) * _MeshBlendShape.x
+                * saturate((_MeshBlendShape.w - eyeDepth) / (0.25 * _MeshBlendShape.w));
+        }
+
+        // The ground's own pixels about a point on screen, clear of the ones multisampling mixed with a rock.
+        float4 GroundColorAt(float2 pixel)
+        {
+            float2 corner = floor(pixel);
+            float2 f = pixel - corner;
+            float4 sum = 0.0;
+            [unroll]
+            for (int i = 0; i < 4; i++)
+            {
+                int2 cell = int2(i & 1, i >> 1);
+                int2 q = int2(corner) + cell;
+                if (!Inside(q) || !ShowsGround(q, SurfaceAt(q)) || BesideStanding(q)) continue;
+                float2 share = lerp(1.0 - f, f, float2(cell));
+                sum += float4(_MeshBlendColor.Load(int3(q, 0)).rgb, 1.0) * (share.x * share.y);
+            }
+            return sum;
+        }
+
         struct MaskedColors
         {
             float4 higher : SV_Target0;
@@ -928,13 +1049,107 @@ Shader "Hidden/MeshBlend"
             {
                 int2 q = ClampPixel(corner + int2(i & 1, i >> 1));
                 uint group = GroupOf(SurfaceAt(q));
+                // Grass over the terrain is the colour a rock there has to fade into.
+                if (group == NO_GROUP && ShowsGround(q, SurfaceAt(q))) group = uint(_MeshBlendTerrainGroup);
                 if (group == NO_GROUP || IsEdgePixel(_MeshBlendSeams.Load(int3(q, 0)))) continue;
+                if (IsGround(group) && BesideStanding(q)) continue;
                 float4 weighed = float4(min(_MeshBlendColor.Load(int3(q, 0)).rgb, 64.0), 1.0);
-                float2 weights = _MeshBlendGroupLinks[group - 1u].zw;
+                float2 weights = _MeshBlendGroupLinks[clamp(int(group) - 1, 0, 7)].zw;
                 output.higher += weighed * weights.x;
                 output.lower += weighed * weights.y;
             }
             return output;
+        }
+
+        float3 GroundFade(int2 p, uint surface, float3 color, out float weight)
+        {
+            float3 positionWS;
+            float height;
+            float radius;
+            weight = FadeAt(p, surface, positionWS, height, radius);
+            if (weight <= 0.0) return color;
+            float eyeDepth = EyeDepth(RawDepthAt(p));
+
+            // Down the rock's own surface to where it meets the ground, and as far again out over the ground: worked
+            // out in the world, so it stays put as the camera moves, and at the contact it is the pixel next door.
+            float3 up = TerrainNormal(positionWS.xz);
+            float3 normal = 0.0;
+            [unroll]
+            for (int y = -1; y <= 1; y++)
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                int2 q = ClampPixel(p + int2(x, y) * 2);
+                if (IdOf(SurfaceAt(q)) == IdOf(surface)) normal += NormalAt(q);
+            }
+            normal = normalize(normal + 1e-5);
+            // Sharp Seams, as for a seam found on screen.
+            weight *= 1.0 - _MeshBlendExtra.w * AngleBetween(normal, up)
+                * saturate(1.0 - height * _MeshBlendBand.z / eyeDepth / 3.0);
+            float3 outward = normal - dot(normal, up) * up;
+            outward = normalize(outward + 1e-5);
+            float3 down = dot(normal, up) * normal - up;
+            float steep = length(down);
+            down /= max(steep, 1e-3);
+            float run = height / max(steep, 0.35);
+            float3 contact = positionWS + down * run;
+
+            float4 sharp = 0.0;
+            [unroll]
+            for (int i = 0; i < 5; i++)
+            {
+                if (sharp.a > 0.5) continue;
+                float3 beyond = contact + outward * (run + 0.04 + 0.12 * i * i);
+                beyond.y = TerrainHeight(beyond.xz);
+                float4 found = GroundColorAt(PixelOf(beyond));
+                if (found.a > sharp.a) sharp = found;
+            }
+
+            float2 about = PixelOf(float3(contact.x, TerrainHeight(contact.xz), contact.z) + outward * 0.5 * radius);
+            float spread = max((height + radius) * _MeshBlendBand.z / eyeDepth, 8.0);
+            float4 higher = BlurredColorAt(_MeshBlendMasked, about, spread);
+            float4 lower = BlurredColorAt(_MeshBlendMaskedLow, float2(p), spread);
+            if (higher.a <= 0.0 || lower.a <= 0.0) { weight = 0.0; return color; }
+            const float3 luma = float3(0.2126, 0.7152, 0.0722);
+            float relative = clamp(dot(color, luma) / max(dot(lower.rgb, luma), 1e-3), 0.4, 1.6);
+            bool outline = false;
+            [unroll]
+            for (int k = 0; k < 8; k++)
+                outline = outline || IdOf(SurfaceAt(ClampPixel(p + Neighbours[k]))) != IdOf(surface)
+                    || IdOf(SurfaceAt(ClampPixel(p + 2 * Neighbours[k]))) != IdOf(surface);
+            if (outline) relative = min(relative, 1.0);
+
+            // Up the rock it only takes on the ground's colour and stays lit as a rock; toward the contact it loses
+            // its own light and shade as well and ends as the ground's own pixels, so no line is left between them.
+            float dissolve = 1.0 - smoothstep(0.15, 0.75, height / max(radius, 1e-4));
+            float3 target = higher.rgb * lerp(relative, 1.0, dissolve);
+            if (sharp.a > 0.0) target = lerp(target, sharp.rgb / sharp.a, dissolve * saturate(sharp.a * 2.0));
+            return lerp(color, target, weight);
+        }
+
+        // A ground pixel beside a fading rock is part rock by multisampling: it shows the ground a little further out.
+        float3 CleanGround(int2 p, float3 color, out float weight)
+        {
+            weight = 0.0;
+            float2 toRock = 0.0;
+            [unroll]
+            for (int i = 0; i < 8; i++)
+            {
+                int2 q = ClampPixel(p + Neighbours[i]);
+                uint beside = SurfaceAt(q);
+                if (!StandsOnGround(beside)) continue;
+                toRock += float2(Neighbours[i]);
+                float3 positionWS;
+                float height;
+                float radius;
+                weight = max(weight, FadeAt(q, beside, positionWS, height, radius));
+            }
+            if (weight <= 0.0) return color;
+            float2 away = -normalize(toRock + 1e-4);
+            float4 clean = GroundColorAt(float2(p) + away * 2.0);
+            if (clean.a < 0.5) clean = GroundColorAt(float2(p) + away * 3.5);
+            if (clean.a < 0.25) { weight = 0.0; return color; }
+            return lerp(color, clean.rgb / clean.a, weight);
         }
 
         float4 FragBlend(Varyings input) : SV_Target
@@ -946,7 +1161,9 @@ Shader "Hidden/MeshBlend"
             uint4 seam = _MeshBlendSeams.Load(int3(p, 0));
 
             SeamPoint near;
-            bool hasSeam = SeamAt(p, own, seam, near);
+            // On the terrain a contact with it is measured by height, see FadeAt; a seam stands for the other contacts.
+            bool byHeight = OverTerrain(WorldAt(p).xz);
+            bool hasSeam = !(byHeight && AgainstTerrain(p, own, seam)) && SeamAt(p, own, seam, near);
             // How much of the other surface this pixel shows, for the weight view.
             float taken = 0.0;
             float3 result = color.rgb;
@@ -1074,6 +1291,20 @@ Shader "Hidden/MeshBlend"
                 }
             }
 
+            if (byHeight && StandsOnGround(layers))
+            {
+                float fade;
+                result = GroundFade(p, layers, result, fade);
+                taken = max(taken, fade);
+                changed = changed || fade > 0.0;
+            }
+            else if (byHeight && ShowsGround(p, layers))
+            {
+                float cleaned;
+                result = CleanGround(p, result, cleaned);
+                changed = changed || cleaned > 0.0;
+            }
+
             if (_MeshBlendDebug == 1)
             {
                 if (own == NO_GROUP) return float4(color.rgb * 0.15, 1.0);
@@ -1103,8 +1334,41 @@ Shader "Hidden/MeshBlend"
             float2 scale = _MeshBlendSize.xy / _MeshBlendOcclusionSize.xy;
             int2 p = ClampPixel(int2(input.positionCS.xy * scale));
             uint layers = SurfaceAt(p);
+            float rawHere = RawDepthAt(p);
+            bool rock = StandsOnGround(layers);
+            bool byHeight = OverTerrain(WorldAt(p).xz);
+            if (byHeight && (rock || ShowsGround(p, layers)))
+            {
+                // Near a rock's contact with the ground the occlusion is held at the level around it, by the same
+                // height as the blend: on the ground, by how much of what surrounds the pixel is a rock's foot.
+                float pixels = clamp(_MeshBlendExtra.z * _MeshBlendBand.z / EyeDepth(rawHere), 2.0, 96.0);
+                float level = 0.0;
+                float foot = 0.0;
+                [unroll]
+                for (int s = 0; s < 24; s++)
+                {
+                    float turn = s * (TWO_PI / 12.0) + (s >= 12 ? PI / 12.0 : 0.0);
+                    float2 at = float2(p) + pixels * (s >= 12 ? 0.45 : 1.0) * float2(cos(turn), sin(turn));
+                    if (s < 12) level += OcclusionAt(at) / 12.0;
+                    int2 q = ClampPixel(int2(round(at)));
+                    uint there = SurfaceAt(q);
+                    float3 ws;
+                    float h;
+                    float rad;
+                    if (!rock && StandsOnGround(there)) foot += FadeAt(q, there, ws, h, rad) / 24.0;
+                }
+                float3 positionWS;
+                float height;
+                float radius;
+                float near01 = rock ? FadeAt(p, layers, positionWS, height, radius) : saturate(foot * 4.0);
+                float own = OcclusionAt(float2(p));
+                if (near01 > 0.0) return lerp(own, max(own, level), near01 * (1.0 - _MeshBlendExtra.y)).xxxx;
+            }
+
+            uint4 seam = _MeshBlendSeams.Load(int3(p, 0));
             SeamPoint near;
-            if (!SeamAt(p, GroupOf(layers), _MeshBlendSeams.Load(int3(p, 0)), near)) discard;
+            if (byHeight && AgainstTerrain(p, GroupOf(layers), seam)) discard;
+            if (!SeamAt(p, GroupOf(layers), seam, near)) discard;
 
             // SSAO darkens a contact over its own radius, often far wider than the band, so the occlusion is held over
             // its own reach, at the level of the occlusion around this pixel out at that reach: a ring of samples about
